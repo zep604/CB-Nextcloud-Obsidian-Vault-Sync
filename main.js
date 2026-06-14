@@ -52,6 +52,7 @@ var init_types = __esm({
       networkConcurrency: 16,
       syncOnWifiOnly: false,
       syncBookmarks: true,
+      syncConfigDir: false,
       debugMode: false,
       chunkedUploadEnabled: true,
       fileLockingEnabled: true,
@@ -132,7 +133,7 @@ var init_LoginFlowV2 = __esm({
         const res = await (0, import_obsidian.requestUrl)({
           url: `${base}/index.php/login/v2`,
           method: "POST",
-          headers: { "User-Agent": "Obsidian Nextcloud Sync" },
+          headers: { "User-Agent": "CB Nextcloud Sync" },
           throw: false
         });
         if (res.status === 404 || res.status === 405) {
@@ -407,6 +408,10 @@ var init_SettingTab = __esm({
         }));
         new import_obsidian2.Setting(containerEl).setName("Sync bookmarks").setDesc(`The ${configDir} config folder is excluded from sync. Enable this to also sync Obsidian bookmarks (${configDir}/bookmarks.json) across devices.`).addToggle((toggle) => toggle.setValue(this.plugin.settings.syncBookmarks).onChange(async (value) => {
           this.plugin.settings.syncBookmarks = value;
+          await this.plugin.saveSettings();
+        }));
+        new import_obsidian2.Setting(containerEl).setName("Sync config folder (.obsidian)").setDesc(`Sync the ${configDir} folder (themes, plugins, settings) across devices. The plugin’s own directory (${configDir}/plugins/nextcloud-sync/) is always excluded to prevent self-modification loops. workspace.json and workspace-mobile.json are also excluded. To bootstrap a new device, place an empty “.vault-init” file in the remote vault root and enable this setting before the first sync.`).addToggle((toggle) => toggle.setValue(this.plugin.settings.syncConfigDir).onChange(async (value) => {
+          this.plugin.settings.syncConfigDir = value;
           await this.plugin.saveSettings();
         }));
         this.addNumberSlider(containerEl, {
@@ -2081,7 +2086,7 @@ var init_StatusBarItem = __esm({
         if (this.conflictCount > 0) return `${this.conflictCount} unresolved conflict(s). Search #conflict to find them.`;
         if (this.errorCount > 0) return `${this.errorCount} file(s) failed to sync and will be retried.`;
         if (this.lastSyncTime) return `Last synced: ${new Date(this.lastSyncTime).toLocaleString()}`;
-        return "Nextcloud Sync";
+        return "CB Nextcloud Sync";
       }
     };
   }
@@ -3757,11 +3762,41 @@ var SyncEngine = class {
     summary.errorCount++;
     summary.errors.push({ path, message: err instanceof Error ? err.message : String(err) });
   }
+  /** Bootstrap a fresh vault from remote when .vault-init marker is present and syncConfigDir is on. */
+  async maybeBootstrap(remoteFiles, summary) {
+    if (!this.opts.settings.syncConfigDir) return false;
+    const markerPath = ".vault-init";
+    const hasMarker = remoteFiles.some((f) => f.path === markerPath);
+    if (!hasMarker) return false;
+    const localFiles = await this.scanLocalFiles();
+    const substantialLocalFiles = [...localFiles.keys()].filter(
+      (p) => !p.startsWith(this.opts.configDir + "/") && p !== this.opts.configDir && p !== markerPath
+    );
+    if (substantialLocalFiles.length > 0) {
+      new import_obsidian9.Notice("⚠️ .vault-init found but vault is not empty. Skipping bootstrap.");
+      return false;
+    }
+    new import_obsidian9.Notice("🔄 Bootstrapping vault from remote…");
+    const configDir = this.opts.configDir;
+    const ownDir = `${configDir}/plugins/nextcloud-sync`;
+    const configFiles = remoteFiles.filter(
+      (f) => f.path.startsWith(configDir + "/") && !f.path.startsWith(ownDir + "/") && f.path !== ownDir && f.path !== `${configDir}/workspace.json` && f.path !== `${configDir}/workspace-mobile.json`
+    );
+    for (const remote of configFiles) {
+      const remoteId = remote.checksum != null ? remote.checksum : remote.etag;
+      const idType = remote.checksum ? "sha256" : "etag";
+      await this.downloadFile(remote, remoteId, idType, summary);
+    }
+    await this.client.deleteFile(markerPath, null);
+    new import_obsidian9.Notice("✅ Vault bootstrapped from remote. Please restart Obsidian.", 8e3);
+    return true;
+  }
   /** First-ever sync: full scan → Dry Run → user approval → execute. Returns false if cancelled. */
   async initialSync(summary) {
     var _a;
     const client = this.client;
     const remoteFiles = await client.getFiles("");
+    if (await this.maybeBootstrap(remoteFiles, summary)) return true;
     const localFiles = await this.scanLocalFiles();
     await this.resolveRemoteChecksums(remoteFiles, localFiles);
     const plan = this.buildInitialPlan(localFiles, remoteFiles);
@@ -4476,7 +4511,14 @@ var SyncEngine = class {
     if (isSyncTmpPath(path)) return true;
     if (path === this.bookmarksPath) return !this.opts.settings.syncBookmarks;
     const configDir = this.opts.configDir;
-    return path === configDir || path.startsWith(`${configDir}/`);
+    if (path === configDir || path.startsWith(`${configDir}/`)) {
+      const ownDir = `${configDir}/plugins/nextcloud-sync`;
+      if (path === ownDir || path.startsWith(`${ownDir}/`)) return true;
+      if (path === `${configDir}/workspace.json`) return true;
+      if (path === `${configDir}/workspace-mobile.json`) return true;
+      return !this.opts.settings.syncConfigDir;
+    }
+    return false;
   }
 };
 
@@ -4666,7 +4708,7 @@ var FileLogger = class {
       if (await this.adapter.exists(p)) {
         await this.adapter.append(p, line);
       } else {
-        await this.adapter.write(p, `# Nextcloud Sync \u2014 diagnostic log
+        await this.adapter.write(p, `# CB Nextcloud Sync \u2014 diagnostic log
 
 ${line}`);
       }
